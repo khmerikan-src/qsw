@@ -50,31 +50,82 @@ alive() { # pid of the shell started directly (not via a unit)
     return 1
 }
 
-# the pid(s) of the quickshell processes belonging to a profile — by exact
-# process name, never by cmdline pattern (that matches the caller's own shell)
-shell_pids() { # name
-    local n=$1 slot path unit p cmd found=()
-    slot=$(pget "$n" SLOT); path=$(pget "$n" PATH); unit=$(pget "$n" UNIT)
-    for p in $(pgrep -x quickshell 2>/dev/null) $(pgrep -x qs 2>/dev/null); do
-        cmd=$( { tr '\0' ' ' <"/proc/$p/cmdline"; } 2>/dev/null ) || continue
-        if [ -n "$path" ]; then
-            case "$cmd" in *"$path"*) found+=("$p") ;; esac
-        elif [ "$slot" = config ]; then
-            # a slot shell runs the default config: no -p and no -c on the line
-            case "$cmd" in *" -p "*|*" -c "*) ;; *" -d"*) found+=("$p") ;; esac
+# the shell directory a profile actually runs: its configured PATH, or — when
+# that no longer exists (e.g. an upgrade rebuilt into versions/<hash>) — the
+# newest build under it.
+resolve_path() { # name
+    local n=$1 p b
+    p=$(pget "$n" PATH)
+    [ -n "$p" ] || return 1
+    if [ -f "$p/shell.qml" ] || [ -f "$p/Shell.qml" ]; then printf '%s\n' "$p"; return 0; fi
+    b=$(ls -dt "${p%/src/quickshell}/versions/"*/src/quickshell 2>/dev/null | head -1)
+    if [ -n "$b" ] && { [ -f "$b/shell.qml" ] || [ -f "$b/Shell.qml" ]; }; then
+        printf '%s\n' "$b"; return 0
+    fi
+    printf '%s\n' "$p"
+}
+
+# which profile owns a quickshell/qs pid, or nothing at all
+owner_of_pid() { # pid
+    local p=$1 n slot path unit cmd roots r mp
+    cmd=$( { tr '\0' ' ' <"/proc/$p/cmdline"; } 2>/dev/null ) || return 1
+    for n in $(names); do
+        slot=$(pget "$n" SLOT); path=$(pget "$n" PATH); unit=$(pget "$n" UNIT)
+        [ -n "$path" ] || continue
+        roots="$path
+$(resolve_path "$n" 2>/dev/null)"
+        case "$path" in
+            */src/quickshell) roots="$roots
+${path%/src/quickshell}/versions/*" ;;   # any build of this install
+        esac
+        for r in $roots; do
+            case "$cmd" in *"$r"*) printf '%s\n' "$n"; return 0 ;; esac
+        done
+        if [ -n "$unit" ]; then
+            mp=$(systemctl --user show "$unit" -p MainPID --value 2>/dev/null)
+            if [ -n "$mp" ] && [ "$mp" != 0 ]; then
+                [ "$p" = "$mp" ] && { printf '%s\n' "$n"; return 0; }
+                pgrep -P "$mp" 2>/dev/null | grep -qx "$p" && { printf '%s\n' "$n"; return 0; }
+            fi
         fi
     done
+    # a slot shell runs the default config: no -p and no -c on the line
+    case "$cmd" in
+        *" -p "*|*" -c "*) ;;
+        *" -d"*)
+            for n in $(names); do
+                [ "$(pget "$n" SLOT)" = config ] && { printf '%s\n' "$n"; return 0; }
+            done ;;
+    esac
+    return 1
+}
+
+# the pid(s) of the quickshell processes belonging to a profile
+shell_pids() { # name
+    local n=$1 p unit mp
+    for p in $(pgrep -x quickshell 2>/dev/null) $(pgrep -x qs 2>/dev/null); do
+        [ "$(owner_of_pid "$p" 2>/dev/null)" = "$n" ] && printf '%s\n' "$p"
+    done
+    unit=$(pget "$n" UNIT)
     if [ -n "$unit" ]; then
-        # a unit-launched shell: its supervisor is MainPID, the shell is its child
-        local mp
         mp=$(systemctl --user show "$unit" -p MainPID --value 2>/dev/null)
         if [ -n "$mp" ] && [ "$mp" != 0 ]; then
-            found+=("$mp")
-            for p in $(pgrep -P "$mp" 2>/dev/null); do found+=("$p"); done
+            printf '%s\n' "$mp"
+            for p in $(pgrep -P "$mp" 2>/dev/null); do printf '%s\n' "$p"; done
         fi
     fi
-    [ ${#found[@]} -gt 0 ] && printf '%s\n' "${found[@]}"
-    return 0
+    awk '!seen[$0]++'
+}
+
+# kill every quickshell/qs that belongs to a profile other than the given one
+# (catches duplicates a previous switch left behind)
+purge_others() { # keep name
+    local p o
+    for p in $(pgrep -x quickshell 2>/dev/null) $(pgrep -x qs 2>/dev/null); do
+        o=$(owner_of_pid "$p" 2>/dev/null) || continue
+        [ "$o" = "$1" ] && continue
+        kill "$p" 2>/dev/null
+    done
 }
 
 stop_profile() { # name
@@ -82,8 +133,8 @@ stop_profile() { # name
     unit=$(pget "$n" UNIT)
     [ -n "$unit" ] && systemctl --user is-active --quiet "$unit" && systemctl --user stop "$unit" 2>/dev/null
     for p in $(shell_pids "$n"); do kill "$p" 2>/dev/null; done
-    # helper daemons the shell spawned (clipboard watcher, stats, screentime)
-    for p in $(pgrep -x python3 2>/dev/null) $(pgrep -x wl-paste 2>/dev/null); do
+    # helper daemons the shell spawned (clipboard watcher, stats, screentime, cava)
+    for p in $(pgrep -x python3 2>/dev/null) $(pgrep -x wl-paste 2>/dev/null) $(pgrep -x cava 2>/dev/null); do
         case "$( { tr '\0' ' ' <"/proc/$p/cmdline"; } 2>/dev/null )" in
             */quickshell/scripts/*) kill "$p" 2>/dev/null ;;
         esac
@@ -165,7 +216,11 @@ cmd_list() {
             if [ -d "$SLOT" ] && [ ! -d "$STORE/$n" ]; then state="in place"; else state="parked"; fi
             where="$SLOT"
         elif [ -n "$unit" ]; then
-            systemctl --user is-active --quiet "$unit" && state="running" || state="stopped"
+            if systemctl --user is-active --quiet "$unit" || [ -n "$(shell_pids "$n")" ]; then
+                state="running"
+            else
+                state="stopped"
+            fi
             where="systemd:$unit"
         else
             state=$( [ -n "$(shell_pids "$n")" ] && echo running || echo stopped )
@@ -184,10 +239,13 @@ cmd_use() {
     [ -z "$cur" ] && cur=$(infer_current)
     slot=$(pget "$n" SLOT)
     if [ "$cur" = "$n" ] && [ -n "$(shell_pids "$n")" ]; then
+        purge_others "$n"
         say "$n is already running."
         return 0
     fi
     [ -n "$cur" ] && stop_profile "$cur"
+    # a switch must leave exactly one shell: drop leftovers from earlier switches
+    purge_others "$n"
     if [ "$slot" = config ] && { [ ! -d "$SLOT" ] || [ -d "$STORE/$n" ]; }; then
         [ -d "$SLOT" ] && park_slot "${cur:-unmanaged}"
         claim_slot "$n"
@@ -208,6 +266,7 @@ cmd_stop() {
     local cur; cur=$(current)
     [ -n "$cur" ] || die "nothing to stop"
     stop_profile "$cur"
+    purge_others ""
     say "stopped $cur"
 }
 
@@ -277,8 +336,11 @@ cmd_discover() {
     if [ -f "$SLOT/shell.qml" ] && grep -q 'impasto' "$SLOT/shell.qml" 2>/dev/null; then
         printf 'DESC=Impasto — island bar, dock, desktop widgets\nSLOT=config\n' >"$CONFDIR/impasto.conf"
     fi
-    local sp="$HOME/.local/share/serpantinum/src/quickshell"
-    if [ -f "$sp/Shell.qml" ]; then
+    local sp="$HOME/.local/share/serpantinum/src/quickshell" built
+    # prefer the built tree: the source dir may not exist after a release build
+    built=$(ls -dt "$HOME/.local/share/serpantinum"/versions/*/src/quickshell 2>/dev/null | head -1)
+    [ -n "$built" ] && sp="$built"
+    if [ -f "$sp/Shell.qml" ] || [ -f "$sp/shell.qml" ]; then
         printf 'DESC=Serpantinum — the stock fork shell\nSLOT=none\nPATH=%s\nUNIT=serpantinum-shell.service\n' "$sp" \
             >"$CONFDIR/serpantinum.conf"
     fi
