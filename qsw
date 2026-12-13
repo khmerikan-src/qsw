@@ -103,18 +103,22 @@ ${path%/src/quickshell}/versions/*" ;;   # any build of this install
 # the pid(s) of the quickshell processes belonging to a profile
 shell_pids() { # name
     local n=$1 p unit mp
+    local -a pids=()
     for p in $(pgrep -x quickshell 2>/dev/null) $(pgrep -x qs 2>/dev/null); do
-        [ "$(owner_of_pid "$p" 2>/dev/null)" = "$n" ] && printf '%s\n' "$p"
+        [ "$(owner_of_pid "$p" 2>/dev/null)" = "$n" ] && pids+=("$p")
     done
     unit=$(pget "$n" UNIT)
     if [ -n "$unit" ]; then
         mp=$(systemctl --user show "$unit" -p MainPID --value 2>/dev/null)
         if [ -n "$mp" ] && [ "$mp" != 0 ]; then
-            printf '%s\n' "$mp"
-            for p in $(pgrep -P "$mp" 2>/dev/null); do printf '%s\n' "$p"; done
+            pids+=("$mp")
+            for p in $(pgrep -P "$mp" 2>/dev/null); do pids+=("$p"); done
         fi
     fi
-    awk '!seen[$0]++'
+    if [ ${#pids[@]} -gt 0 ]; then
+        printf '%s\n' "${pids[@]}" | awk '!seen[$0]++'
+    fi
+    return 0
 }
 
 # kill every quickshell/qs that belongs to a profile other than the given one
