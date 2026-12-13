@@ -185,7 +185,11 @@ start_profile() { # name
     if [ -n "$unit" ]; then
         systemctl --user start "$unit" || die "could not start $unit"
     elif [ "$slot" = config ]; then
-        ( setsid qs -d >/dev/null 2>&1 & echo $! >"$STATE/pid" )
+        local qsbin
+        qsbin=$(command -v qs 2>/dev/null || true)
+        [ -n "$qsbin" ] || qsbin=/usr/sbin/qs
+        [ -x "$qsbin" ] || die "qs not found (looked in PATH and /usr/sbin/qs)"
+        ( setsid "$qsbin" -d >/dev/null 2>&1 & echo $! >"$STATE/pid" )
     elif [ -n "$path" ]; then
         [ -f "$path/shell.qml" ] || [ -f "$path/Shell.qml" ] || die "$path has no shell entry point"
         ( setsid quickshell -p "$path" -d >/dev/null 2>&1 & echo $! >"$STATE/pid" )
